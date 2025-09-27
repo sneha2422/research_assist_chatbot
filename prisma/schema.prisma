@@ -1,0 +1,104 @@
+import { NextResponse } from 'next/server'
+import fs from 'fs'
+import path from 'path'
+import { prisma } from '@/lib/prisma'
+
+// --- text extraction helper ---
+async function extractTextFromFile(filePath: string, mimetype: string) {
+  if (mimetype === 'text/plain' || filePath.endsWith('.txt') || filePath.endsWith('.md')) {
+    return fs.promises.readFile(filePath, 'utf-8')
+  }
+
+  try {
+    if (filePath.endsWith('.pdf')) {
+      try {
+        const req: any = eval('require')
+        const pdf = req('pdf-parse')
+        const data = await fs.promises.readFile(filePath)
+        const res = await pdf.default(data)
+        return res.text
+      } catch (err) {
+        console.warn('[upload] pdf-parse not available:', err)
+      }
+    }
+
+    if (filePath.endsWith('.docx')) {
+      try {
+        const req: any = eval('require')
+        const mammoth = req('mammoth')
+        const res = await mammoth.extractRawText({ path: filePath })
+        return res.value
+      } catch (err) {
+        console.warn('[upload] mammoth not available:', err)
+      }
+    }
+  } catch (err) {
+    console.warn('[upload] text extraction failed:', err)
+  }
+
+  return '[No text extracted]'
+}
+
+// --- POST handler ---
+export async function POST(req: Request) {
+  try {
+    const formData = await req.formData()
+    const sessionIdField = formData.get('sessionId')
+    const sessionId = typeof sessionIdField === 'string' ? sessionIdField : null
+
+    const savedFiles: any[] = []
+    const uploadDir = path.join(process.cwd(), 'uploads')
+
+    try {
+      await fs.promises.mkdir(uploadDir, { recursive: true })
+    } catch (err) {
+      console.warn('[upload] failed to ensure uploads directory', err)
+    }
+
+    const entries = formData.getAll('file')
+    for (const entry of entries) {
+      if (!entry) continue
+
+      const file: any = entry
+      const filename = file.name || `upload_${Date.now()}`
+      const safeName = `${Date.now()}_${filename.replace(/[^a-zA-Z0-9_.-]/g, '_')}`
+      const outPath = path.join(uploadDir, safeName)
+
+      const buffer = Buffer.from(await file.arrayBuffer())
+      await fs.promises.writeFile(outPath, buffer)
+
+      const content = await extractTextFromFile(outPath, file.type || '')
+
+      try {
+        const created = await prisma.file.create({
+          data: {
+            name: filename,
+            filename: safeName,
+            mimetype: file.type || 'application/octet-stream',
+            size: buffer.length,
+            content,
+            sessionId: sessionId || null,
+          },
+        })
+        savedFiles.push(created)
+      } catch (dbErr: any) {
+        console.error('[upload] prisma save failed for', filename, dbErr)
+        savedFiles.push({
+          id: null,
+          name: filename,
+          filename: safeName,
+          mimetype: file.type,
+          size: buffer.length,
+          content,
+          sessionId: sessionId,
+          _dbError: dbErr.message,
+        })
+      }
+    }
+
+    return NextResponse.json({ files: savedFiles })
+  } catch (err: any) {
+    console.error('[upload] error', err)
+    return NextResponse.json({ error: String(err) }, { status: 500 })
+  }
+}
